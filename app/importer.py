@@ -11,7 +11,10 @@ Paperless-ngx only accepts text/plain and text/csv among text types, so:
   * any other text/* (markdown, xml, json, code, ...) -> normalized to .txt
   * if libmagic would still classify the converted .txt as something paperless
     rejects, the text is rendered to PDF instead so it is never refused.
-Binary files (PDF, images, office documents, ...) are skipped.
+  * PDF (IMPORT_PDF=true, default) -> uploaded unchanged; story codes are read
+                                 from its text layer, or, for scanned PDFs, from
+                                 the OCR text paperless produces after import.
+Other binary files (images, office documents, ...) are skipped.
 """
 from __future__ import annotations
 
@@ -89,6 +92,8 @@ class Config:
     after_import: str
     done_dir: Path | None
     dry_run: bool
+    import_pdf: bool
+    pdf_header_pages: int
     wait_for_task: bool
     task_timeout: int
     max_attempts: int
@@ -133,6 +138,8 @@ class Config:
             after_import=(e("AFTER_IMPORT", "keep") or "keep").lower(),
             done_dir=Path(done) if done else None,
             dry_run=_bool(e("DRY_RUN"), False),
+            import_pdf=_bool(e("IMPORT_PDF"), True),
+            pdf_header_pages=int(e("PDF_HEADER_PAGES", "2")),
             wait_for_task=_bool(e("WAIT_FOR_TASK"), True),
             task_timeout=int(e("TASK_TIMEOUT", "600")),
             max_attempts=int(e("MAX_ATTEMPTS", "3")),
@@ -173,8 +180,8 @@ HTML_EXTS = {".html", ".htm", ".xhtml", ".shtml", ".mht"}
 _HTML_SNIFF = re.compile(rb"<\s*(!doctype\s+html|html[\s>]|head[\s>]|body[\s>]|p[\s>]|div[\s>]|br\s*/?>)", re.I)
 
 
-def classify(path: Path) -> str | None:
-    """Return 'html', 'text', or None (not a text file)."""
+def classify(path: Path, import_pdf: bool = True) -> str | None:
+    """Return 'html', 'text', 'pdf', or None (not an importable file)."""
     try:
         mime = magic.from_file(str(path), mime=True) or ""
     except Exception as exc:  # unreadable
@@ -182,6 +189,8 @@ def classify(path: Path) -> str | None:
         return None
     if mime == "inode/x-empty":
         return None
+    if mime == "application/pdf":
+        return "pdf" if import_pdf else None
     is_text = mime.startswith("text/") or mime in EXTRA_TEXT_MIMES
     if not is_text:
         return None
@@ -259,8 +268,39 @@ class Prepared:
     method: str         # how it was converted (for logs/state)
 
 
+def pdf_text(data: bytes, pages: int) -> str:
+    """Text of the first few pages of a PDF ('' if it has no text layer)."""
+    import io
+    from pypdf import PdfReader
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        out = []
+        for page in reader.pages[:max(pages, 1)]:
+            out.append(page.extract_text() or "")
+        return "\n".join(out)
+    except Exception as exc:
+        log.debug("could not read PDF text: %s", exc)
+        return ""
+
+
+def pdf_title(data: bytes) -> str | None:
+    import io
+    from pypdf import PdfReader
+    try:
+        meta = PdfReader(io.BytesIO(data)).metadata
+        t = (meta.title or "").strip() if meta else ""
+        return t or None
+    except Exception:
+        return None
+
+
 def prepare(path: Path, kind: str, cfg: Config) -> Prepared:
     raw = path.read_bytes()
+    if kind == "pdf":
+        # paperless accepts PDFs as-is; only read the text for story codes.
+        title = pdf_title(raw) or path.stem
+        return Prepared(path.stem + ".pdf", raw, "application/pdf",
+                        pdf_text(raw, cfg.pdf_header_pages), title, "pdf")
     text = decode(raw)
     stem = path.stem
     if kind == "html":
@@ -453,6 +493,9 @@ class Paperless:
             delay = min(delay * 1.5, 15)
         return "TIMEOUT", None, f"task {task_id} not finished after {self.cfg.task_timeout}s"
 
+    def document_content(self, doc_id: int) -> str:
+        return self._req("GET", f"/api/documents/{doc_id}/?fields=id,content").json().get("content") or ""
+
     def find_by_checksum(self, md5: str) -> int | None:
         data = self._req("GET", f"/api/documents/?checksum__iexact={md5}&page_size=1").json()
         res = data.get("results", [])
@@ -478,6 +521,22 @@ class State:
             status TEXT, attempts INTEGER DEFAULT 0, doc_id INTEGER,
             tags TEXT, method TEXT, message TEXT, updated REAL)""")
         self.db.commit()
+
+    def recheck_skipped_pdfs(self) -> None:
+        """Files skipped as 'not_text' before PDF import existed: forget the
+        PDFs among them so they are picked up on this scan (runs once)."""
+        self.db.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
+        if self.db.execute("SELECT 1 FROM meta WHERE k='pdf_recheck'").fetchone():
+            return
+        n = 0
+        for (path,) in self.db.execute("SELECT path FROM files WHERE status='not_text'").fetchall():
+            if Path(path).is_file() and classify(Path(path)) == "pdf":
+                self.db.execute("DELETE FROM files WHERE path=?", (path,))
+                n += 1
+        self.db.execute("INSERT INTO meta VALUES('pdf_recheck','1')")
+        self.db.commit()
+        if n:
+            log.info("re-queued %d PDF(s) that earlier scans skipped", n)
 
     def get(self, path: str) -> dict | None:
         cur = self.db.execute("SELECT size,mtime,sha256,status,attempts FROM files WHERE path=?", (path,))
@@ -541,7 +600,7 @@ def process(path: Path, cfg: Config, state: State, api: Paperless | None) -> str
         state.put(key, size=st.st_size, mtime=st.st_mtime, status="too_large")
         return "too_large"
 
-    kind = classify(path)
+    kind = classify(path, cfg.import_pdf)
     if kind is None:
         state.put(key, size=st.st_size, mtime=st.st_mtime, status="not_text")
         log.debug("skip (not text): %s", path)
@@ -556,7 +615,7 @@ def process(path: Path, cfg: Config, state: State, api: Paperless | None) -> str
         return "duplicate"
 
     prep = prepare(path, kind, cfg)
-    if not prep.text.strip():
+    if kind != "pdf" and not prep.text.strip():
         state.put(key, size=st.st_size, mtime=st.st_mtime, sha256=sha, status="empty")
         return "empty"
     codes = extract_codes(prep.text, cfg)
@@ -582,6 +641,19 @@ def process(path: Path, cfg: Config, state: State, api: Paperless | None) -> str
     common = dict(size=st.st_size, mtime=st.st_mtime, sha256=sha, attempts=attempts,
                   tags=json.dumps(tags), method=prep.method)
     if status in ("SUCCESS", "QUEUED"):
+        if kind == "pdf" and not codes and doc_id:
+            # Scanned PDF (no text layer) or codes not found locally: use the
+            # text paperless extracted/OCR'd and tag the document afterwards.
+            try:
+                ocr_codes = extract_codes(api.document_content(doc_id), cfg)
+                if ocr_codes:
+                    new = [tag_name(c, cfg) for c in ocr_codes]
+                    api.add_tags(doc_id, [api.tag_id(t) for t in new])
+                    tags = new + tags
+                    common["tags"] = json.dumps(tags)
+                    log.info("tagged %s from paperless OCR text: %s", path, new)
+            except Exception as exc:
+                log.warning("could not read paperless content for document %s: %s", doc_id, exc)
         state.put(key, status="imported", doc_id=doc_id, message=msg[:1000], **common)
         log.info("imported %s -> document %s", path, doc_id if doc_id else "(queued)")
         after_import(path, cfg)
@@ -640,9 +712,9 @@ def main() -> None:
     if args.test_codes:
         for f in args.test_codes:
             p = Path(f)
-            kind = classify(p)
+            kind = classify(p, cfg.import_pdf)
             if kind is None:
-                print(f"{p}: not a text file (skipped)")
+                print(f"{p}: not a text or PDF file (skipped)")
                 continue
             prep = prepare(p, kind, cfg)
             codes = extract_codes(prep.text, cfg)
@@ -654,6 +726,8 @@ def main() -> None:
     cfg.dry_run = cfg.dry_run or args.dry_run
     cfg.validate(need_api=not cfg.dry_run)
     state = State(cfg.state_dir / "state.db")
+    if cfg.import_pdf:
+        state.recheck_skipped_pdfs()
     api = None if cfg.dry_run else Paperless(cfg)
     if api:
         delay = 5

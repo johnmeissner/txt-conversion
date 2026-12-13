@@ -3,3 +3,4 @@ beautifulsoup4==4.15.0
 charset-normalizer==3.5.1
 python-magic==0.4.27
 weasyprint==70.0
+pypdf==6.17.0
