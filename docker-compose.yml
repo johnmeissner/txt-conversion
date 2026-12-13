@@ -1,0 +1,16 @@
+services:
+  txt-conversion:
+    build: .
+    image: txt-conversion:latest
+    container_name: txt-conversion
+    restart: unless-stopped
+    env_file: .env
+    # Run as the owner of the source folder if needed, e.g. "1000:1000"
+    # user: "1000:1000"
+    volumes:
+      # Folder to scan. Read-only is fine unless AFTER_IMPORT is move/delete.
+      - /path/to/your/documents:/source:ro
+      # Keeps track of what has already been imported. Do not lose this.
+      - ./data:/data
+      # Optional allowlist of story codes (set STORY_CODE_ALLOWLIST=/config/story-codes.txt)
+      # - ./story-codes.txt:/config/story-codes.txt:ro
